@@ -1,0 +1,754 @@
+# docs/ARCHITECTURE.md — Evidence_maker (Tamper-Evident Witness)
+
+**Status:** Single source of truth for *how*. `docs/specs.md` defines *what*. If the two conflict, `docs/specs.md` wins on scope and UX; this file wins on every byte-level and schema detail.
+**Hash spec ID:** `TEW-HASH-v1` (any change to §3 requires a new ID and a Verifier that rejects unknown IDs).
+
+---
+
+## 0. Determinism Rules (Read First)
+
+These six rules prevent the #1 failure mode (Recorder ≠ Verifier).
+
+1. **One implementation.** All hashing lives in `lib/crypto.ts`. The Recorder (`lib/recorder.ts`) and the Verifier (`lib/verify.ts`) import the same functions. No copies, no re-implementations, no "equivalent" code.
+2. **Bytes in, bytes out.** Hashes are computed over raw `ArrayBuffer` bytes of the `Blob` as produced by `MediaRecorder`. Never over base64, data URLs, re-muxed output, or decoded frames.
+3. **Strings are verbatim.** `case_id`, `start_timestamp`, and every previous hash are taken **exactly as stored in the manifest**. The Verifier never re-formats, re-parses, trims, or lower/upper-cases them.
+4. **Hex is lowercase, 64 chars, no prefix.** Regex: `^[0-9a-f]{64}$`.
+5. **JSON serialization never affects a hash.** No hash is computed over `manifest.json`. Key order and whitespace in the manifest are irrelevant.
+6. **Exported bytes = hashed bytes.** The exported video file is `new Blob(chunksInOrder)`, byte-for-byte. It is never transcoded, trimmed, or re-muxed.
+
+---
+
+## 1. System Architecture & Privacy Boundary
+
+### 1.1 Data flow
+
+```
+┌──────────────────────────── USER'S PHONE (browser, PWA) ────────────────────────────┐
+│                                                                                      │
+│  Camera/Mic ──► MediaRecorder (timeslice 5000 ms)                                    │
+│                      │  Blob chunk_n                                                 │
+│                      ▼                                                               │
+│            lib/recorder.ts  (serial sealing queue)                                   │
+│                      │  chunk bytes                                                  │
+│                      ▼                                                               │
+│            lib/crypto.ts  ── SHA-256 ──► chunk_hash_n, chained_hash_n                │
+│                      │                                                               │
+│                      ▼                                                               │
+│   IndexedDB (Dexie): chunk Blob + hashes + GPS + IST stamp   ◄── STAYS ON DEVICE     │
+│                      │                                                               │
+│                      │  only the 5 fields below ──────────────────────────┐          │
+│                                                                           │          │
+│   Export: JSZip ─► evidence_<case_id>.<ext> + manifest.json + PDF         │          │
+│   (all client-side, no network)                                           │          │
+└───────────────────────────────────────────────────────────────────────────┼──────────┘
+                                                                            │ HTTPS
+                                          { case_id, chunk_index, chunk_hash,│chained_hash,
+                                            timestamp }                      ▼
+                                                      ┌─────────────────────────────────┐
+                                                      │ /app/api/anchor (Next.js route) │
+                                                      │ adds server_timestamp_ist       │
+                                                      │ stores in Supabase/Map          │
+                                                      └─────────────────────────────────┘
+
+┌────────────────────── PUBLIC VERIFIER (/verify, same browser engine) ───────────────────┐
+│ Drop ZIP or (video + manifest.json) ► lib/verify.ts re-hashes locally ► verdict           │
+│ Optional: GET /api/anchor?case_id=… (hashes only) to compare with anchored records        │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 1.2 What stays on-device vs. what leaves
+
+| Data | Location | Leaves device? |
+| --- | --- | --- |
+| Raw video bytes / chunk Blobs | IndexedDB, exported ZIP | **Never** (no upload API exists) |
+| GPS coordinates | IndexedDB, `manifest.json`, PDF | **Never** (not in `AnchorRequest`) |
+| User-Agent / device make-model | IndexedDB, `manifest.json`, PDF; User-Agent may also be sent as standard HTTP metadata | Never sent as application data; HTTP metadata is visible to the host and not stored in anchor table |
+| State selection, PDF content | Client memory | **Never** |
+| `case_id`, `chunk_index`, `chunk_hash`, `chained_hash`, `timestamp` | Sent to anchor | **Yes (only these)** |
+| `server_timestamp_ist` | Generated by server, returned, stored | Server → device |
+
+**Enforcement:** the anchor route's request validator rejects any request with keys outside the 5-field allow-list (HTTP 400, `UNKNOWN_FIELD`). The only `fetch()` calls in the codebase are in `lib/anchor-client.ts` (POST/GET to `/api/anchor`). Audit all requests with a body or cross-origin; `sendBeacon`, `XMLHttpRequest`, `WebSocket`, and `EventSource` are also prohibited for application data.
+
+### 1.3 Threat model (what each check catches)
+
+| Attack | Detected by |
+| --- | --- |
+| Trim / filter / re-encode / WhatsApp recompress | Whole-file hash mismatch; chunk offsets no longer align |
+| Edit bytes inside chunk *k* | `chunk_hash_k` mismatch → first failing chunk = *k* |
+| Reorder chunks | Chunk hash mismatch at first swapped index |
+| Delete chunk(s) from the tail | Chunk count mismatch (file size equals a chunk boundary) |
+| Edit video **and** rewrite the manifest consistently | **Only** the anchor comparison (hashes anchored at recording time disagree) |
+| Create a fresh, self-consistent video + manifest + `case_id` with no anchor record | Not detected as byte alteration; report `NOT_FOUND` and show `No independent time record matched this pack.` The device-clock time is not independent. |
+| POST a forged fresh-case anchor index, or squat an honest case's pending index | May cause an anchor-sourced false alarm / `ANCHOR_MISMATCH`; show `Anchor record lists chunks not in this pack` for extra indexes, warn on export while any chunk is `PENDING`. No auth is in scope. |
+| Edit unbound metadata (device, GPS, `sealed_at`, `end_timestamp`, `duration_ms`) | Not detected by the hashes; display `Date, time, GPS and device are reported by the recording device and are not independently verified.` |
+| Backdate the device clock | Device `timestamp` is untrusted; the **anchor's** `server_timestamp_ist` is the only independent time |
+| Record something staged or false | **Not detected.** The app proves integrity since sealing, not truth |
+
+The anchor is an **external timestamp record on free-tier storage. It is not a notary and not a trusted timestamping authority.** PDF copy must say so (see §7).
+
+---
+
+## 2. Capture Specification
+
+### 2.1 MIME type fallback order (first supported wins)
+
+```ts
+// lib/recorder.ts
+export const MIME_FALLBACK_ORDER = [
+  'video/webm;codecs=vp8,opus',
+  'video/webm;codecs=vp9,opus',
+  'video/webm',
+  'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+  'video/mp4',
+] as const;
+
+// Selection: first m where MediaRecorder.isTypeSupported(m) === true.
+// If none: show "This browser cannot record. Use Chrome or Safari 14.1+." and abort. No silent default.
+export const TIMESLICE_MS = 5000;
+```
+
+- The selected string is stored verbatim in `CaseManifest.mime_type` and `Case.mime_type`.
+- File extension: `.webm` if the MIME starts with `video/webm`, else `.mp4`. Filename: `evidence_<case_id>.<ext>`.
+- Chunks from `MediaRecorder` are **not independently playable**; only their ordered concatenation is. The Verifier therefore never tries to play a chunk. It slices bytes by manifest offsets.
+
+### 2.2 Case identifiers and clock
+
+| Field | Rule |
+| --- | --- |
+| `case_id` | `crypto.randomUUID()`, lowercase, 36 chars, generated at Start tap |
+| `start_timestamp` | `new Date().toISOString()` (UTC, ms, trailing `Z`, 24 chars), captured **immediately before** `recorder.start(5000)`. Hash-bound. |
+| `sealed_at` (per chunk) | `new Date().toISOString()` captured when chunk sealing finishes. Sent as `AnchorRequest.timestamp`. Not hash-bound. |
+| `server_timestamp_ist` | Server-generated, format `YYYY-MM-DDTHH:mm:ss.sss+05:30`. Not hash-bound. |
+| Display | Always converted to IST via `lib/time.ts` (`Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hourCycle: 'h23' })`). Never use the device's local timezone. |
+
+`toIstIso(ms)` is `new Date(ms + 19800000).toISOString().replace('Z', '+05:30')`. `formatIst12(iso)` formats a clock time such as `4:32 PM` in `Asia/Kolkata`; `formatIst` uses the 24-hour `h23` cycle.
+
+`captureDevice(): Promise<string>` calls `navigator.userAgentData?.getHighEntropyValues(['model'])` when available. Return `''` when the API is unsupported, rejects, or provides an empty model; do not infer a model from the reduced User-Agent string.
+
+Because `case_id` (36 chars) and `start_timestamp` (24 chars) are fixed-length, plain concatenation without a delimiter is unambiguous.
+
+### 2.3 Recording lifecycle
+
+1. **Start tap:** best-effort `await navigator.storage?.persist?.()` inside `try/catch`, then request `getUserMedia({ video: { facingMode: 'environment' }, audio: true })`. If microphone permission is denied, show an inline permission message rather than the generic unsupported-browser error. Request GPS in parallel (`getCurrentPosition`, 5 s timeout; failure → `gps = null`, recording continues).
+2. Generate `case_id`; capture `start_timestamp`; set `t0 = performance.now()` immediately before `recorder.start(TIMESLICE_MS)`. Request a screen wake lock in `try/catch`; unsupported or rejected requests must not stop recording.
+3. `ondataavailable(e)`: if `e.data.size === 0`, ignore. Otherwise set `elapsed_end = round(e.timeStamp - t0)` and `elapsed_start` to the previous chunk's end (0 for the first chunk), then push `e.data` into the **serial sealing queue** (§2.4). Never process chunks concurrently.
+4. **Stop tap / error / unplanned stop:** route all through one idempotent finalize path. On Stop, call `recorder.stop()`, await a promise resolved by the recorder's `stop` event (after final `dataavailable` has queued the tail), then drain the serial queue. On `onerror` or an unplanned `stop`, use the same path and surface the error. Stop all media tracks during finalization. Assemble final Blob (§3.3) → write `Case` → navigate to `/library`.
+5. Anchoring is **decoupled** from sealing: a slow network never delays the counter.
+
+### 2.4 Serial sealing queue (prevents out-of-order chain)
+
+```ts
+// lib/recorder.ts (shape only)
+private queue: Promise<void> = Promise.resolve();
+onChunk(blob: Blob) {
+  this.queue = this.queue.then(() => this.seal(blob)); // strictly ordered
+}
+private async seal(blob: Blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const n = this.nextIndex;                         // 0-based
+  const chunk_hash = await sha256Hex(bytes);
+  const chained_hash = await chainHash(n, bytes, this.caseId, this.startTs, this.prevChained);
+  // 1) persist chunk + hashes to IndexedDB FIRST
+  // 2) increment UI counter "Pieces sealed: N ✔"
+  // 3) enqueue anchor (non-blocking)
+  this.prevChained = chained_hash; this.nextIndex++;
+}
+```
+
+**Acceptance:** at stop time `t` seconds, the sealed chunk count is `⌈t/5⌉`. Demo script: record about 8 s and stop for 2 pieces. Never suppress a non-empty tail chunk.
+
+---
+
+## 3. Exact Cryptographic Specification (`TEW-HASH-v1`)
+
+### 3.1 Primitives
+
+- Algorithm: SHA-256 via `crypto.subtle.digest('SHA-256', data)` only. No JS hashing libraries.
+- Output: lowercase hex, 64 chars.
+- String → bytes: `new TextEncoder().encode(str)` (UTF-8, no BOM).
+- `||` below means **raw byte concatenation, no separator, no length prefix.**
+
+### 3.2 Per-chunk formulas
+
+```
+chunk_hash_n   = hex( SHA-256( chunk_n_bytes ) )
+
+H_0            = hex( SHA-256( chunk_0_bytes || UTF8(case_id || start_timestamp) ) )
+H_n  (n > 0)   = hex( SHA-256( chunk_n_bytes || UTF8(H_{n-1}) ) )
+```
+
+- `chunk_n_bytes` = the exact bytes of the n-th `dataavailable` Blob (non-empty), in arrival order, 0-indexed.
+- `UTF8(H_{n-1})` is the **64-character ASCII hex string** of the previous chained hash, **not** the 32 raw digest bytes.
+- `case_id || start_timestamp` is string concatenation (`case_id + start_timestamp`) before UTF-8 encoding.
+- `chunk_hash_n` is stored for fast comparison and anchoring. It is **not** an input to `H_n`; `H_n` is derived from the raw chunk bytes.
+
+### 3.3 Final file hash
+
+```
+video_blob      = new Blob([chunk_0, chunk_1, …, chunk_{N-1}], { type: mime_type })
+final_file_hash = hex( SHA-256( await video_blob.arrayBuffer() ) )
+```
+
+- Equivalent to hashing the concatenation of all chunk bytes in index order. Tested ceiling: about 3 minutes / 60 MB.
+- Computed once at Stop and stored on `Case`. **Recomputed at export**; if it differs from the stored value, export aborts (`STORAGE_CORRUPTION`).
+- The exported file is exactly `video_blob`. `final_file_hash` printed on PDF Page 2 is this value, and must equal the value the Verifier computes for the same file.
+- Whole-file hashing is one-shot (Web Crypto has no streaming). Tested ceiling: about 3 minutes / 60 MB.
+
+### 3.4 Reference implementation (the only one)
+
+```ts
+// lib/crypto.ts
+const enc = new TextEncoder();
+const HEX64 = /^[0-9a-f]{64}$/;
+
+export async function sha256Hex(data: Uint8Array | ArrayBuffer): Promise<string> {
+  const buf = data instanceof Uint8Array
+    ? new Uint8Array(data).buffer
+    : data;
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+/** n = chunk index. For n===0, prev is ignored and caseId+startTs are used. */
+export async function chainHash(
+  n: number,
+  chunkBytes: Uint8Array,
+  caseId: string,
+  startTimestamp: string,
+  prevChainedHash: string | null,
+): Promise<string> {
+  const prev = prevChainedHash ?? '';
+  if (n > 0 && !isHex64(prev)) {
+    throw new Error('Previous chained hash must be lowercase HEX64');
+  }
+  const suffix = n === 0 ? enc.encode(caseId + startTimestamp) : enc.encode(prev);
+  return sha256Hex(concatBytes(chunkBytes, suffix));
+}
+
+export const isHex64 = (s: string) => HEX64.test(s);
+```
+
+### 3.5 Golden test vectors (must pass in `lib/__tests__/crypto.test.ts` before any UI work)
+
+Inputs:
+- `case_id` = `3f2b8c1e-9a4d-4e7b-8c55-1a2b3c4d5e6f`
+- `start_timestamp` = `2026-12-14T10:30:00.000Z`
+- `chunk_0_bytes` = UTF-8 of `hello-chunk-0`
+- `chunk_1_bytes` = UTF-8 of `hello-chunk-1`
+
+| Value | Expected |
+| --- | --- |
+| `chunk_hash_0` | `6590ae2565a7d954503b02773a2f6ac947026439ae9106e4a965d32f8116b3e0` |
+| `chunk_hash_1` | `31aff80fa7d18c04e2583a6e21f33c004d269c81b45327f3ddab47ecd8727879` |
+| `H_0` | `5d34e7706ebd5705ab9552c21536f5e6cb12e3cc6b8afb036a4356b929de9101` |
+| `H_1` | `12acd0502a6c558a059cc4df4844642abe399e7121ec87dc2762d6e018f0ef9f` |
+| `final_file_hash` (chunk_0 ‖ chunk_1) | `55b97063883556aae38d004f9d605befa067daf9b11fc197a1bd076c375592ca` |
+
+If any value differs, **stop**: the implementation deviates from `TEW-HASH-v1`.
+
+---
+
+## 4. Verifier Algorithm (`lib/verify.ts`)
+
+Runs entirely in the browser. Video bytes are read with `File.arrayBuffer()` and never passed to `fetch`.
+
+### 4.1 Inputs
+
+- (a) Evidence Pack `.zip`: ignore directories and entries under `__MACOSX/`; load `manifest.json`, then require exactly one non-directory video entry and require its basename to exactly equal `manifest.video_filename`. Do not select by a loose regex or silently choose between multiple videos. Ignore the PDF.
+- (b) Two files: require exactly one `.json` file and exactly one other file, which is the video. Any missing, extra, or duplicate candidate is an inline input error.
+
+Input problems (not a ZIP, ambiguous ZIP entries, no manifest, invalid JSON, unknown `hash_spec_id` or `manifest_version`, missing fields, non-hex hashes) are **input errors** shown inline in the drop zone. They are **not** a verdict, so the spec's "exactly two outputs" rule holds. Verdicts exist only once a valid manifest and a video are both present.
+
+`verifyEvidence(video: ArrayBuffer, manifest: unknown, deps?: { lookupAnchors?: (id: string, ms: number) => Promise<AnchorLookupResponse | null> }): Promise<{ ok: false; input_error: string } | { ok: true; result: VerificationResult }>`
+
+`verifyEvidence` and `buildManifest` are pure functions: they NEVER import or call Dexie (`lib/storage.ts`). `verifyEvidence` uses only its optional injected lookup dependency for network access; Node Vitest tests need no `fake-indexeddb`.
+If `deps.lookupAnchors` is omitted, do not access the network; mark the anchor status `UNREACHABLE` and show the required non-MATCH sub-line.
+
+### 4.2 Steps
+
+```
+1. Validate the manifest before hashing. As soon as validation succeeds, start the optional `lookupAnchors(case_id, 2000)` request and local whole-file hashing in parallel; enforce a 2 s timeout. Invalid input does not start a lookup.
+   `found_file_hash = sha256Hex(videoBytes)`
+   L = videoBytes.byteLength;  S = Σ manifest.chunks[i].size_bytes;  N = manifest.chunk_count
+
+2. Chunk-level pass (when L === S):
+   slice videoBytes by manifest offsets, then for i in 0..N-1:
+     found_chunk_hash_i   = sha256Hex(slice_i)
+     found_chained_hash_i = chainHash(i, slice_i, manifest.case_id, manifest.start_timestamp, found_chained_hash_{i-1})
+     if found_chunk_hash_i ≠ manifest.chunks[i].chunk_hash
+        OR found_chained_hash_i ≠ manifest.chunks[i].chained_hash
+          → first failing chunk = i (stop at first)
+   (the chain is recomputed from FOUND bytes, never from manifest values)
+
+3. Boundary-truncation pass (when L < S):
+   if L === manifest.chunks[k].offset_bytes for some k (0 < k < N)
+     → found = k; verify chunks 0..k-1 as in step 2 (informational);
+       verdict ALTERED, kind CHUNK_COUNT_MISMATCH ("expected N, found k")
+   else → ALTERED, kind WHOLE_FILE_MISMATCH
+
+4. L > S → ALTERED, kind WHOLE_FILE_MISMATCH (extra bytes, or re-encoded).
+
+5. Whole-file comparison: found_file_hash vs manifest.final_file_hash.
+   Mismatch with L === S and all chunks verified is impossible unless the manifest itself is inconsistent;
+   report WHOLE_FILE_MISMATCH.
+
+6. Anchor comparison uses the already-started lookup, if configured. The GET query must use `encodeURIComponent(case_id)`.
+   - any record whose chunk_hash/chained_hash ≠ manifest's for the same index → ALTERED, kind ANCHOR_MISMATCH
+   - anchor has indexes ≥ N                                                   → ALTERED, kind CHUNK_COUNT_MISMATCH (expected = anchor max index + 1, found = N), message `Anchor record lists chunks not in this pack`
+   - some manifest chunks have no anchor record                               → PASS allowed; anchor.status = 'PARTIAL', show `k of N chunks anchored`
+   - unreachable / timeout                                                    → PASS allowed; anchor.status = 'UNREACHABLE'
+   - no records at all                                                        → PASS allowed; anchor.status = 'NOT_FOUND'
+
+7. Verdict:
+   AUTHENTIC iff: L === S, found_file_hash === manifest.final_file_hash, every chunk verified, anchor check did not fail.
+   Otherwise ALTERED with the first applicable failure in this precedence:
+   CHUNK_COUNT_MISMATCH > CHUNK_HASH_MISMATCH > WHOLE_FILE_MISMATCH > ANCHOR_MISMATCH.
+```
+
+Both whole-file and chunk-level checks always run (two SHA passes; sub-second for demo-size files). The whole-file hash gives a fast, unconditional answer for any trimmed or re-encoded file; the chunk pass pinpoints *where* when the byte layout is intact.
+
+**"Unchanged since" time:** `server_timestamp_ist` of the last anchored chunk (`time_source: 'ANCHOR'`); if no anchor record exists, `manifest.end_timestamp` shown in IST and labelled "device clock, not independently anchored" (`time_source: 'DEVICE_CLOCK'`).
+
+Whenever `anchor.status !== 'MATCH'`, display the mandatory sub-line `No independent time record matched this pack.` This also applies to the otherwise internally consistent fresh-case forgery (`NOT_FOUND`).
+
+**UI wording rule (fixed strings):**
+- Pass: `✅ Authentic — Unchanged since {IST time}`
+- Fail: `❌ Altered — Hash mismatch detected`
+- One-line note under every result: *"Authentic means this file is byte-identical to what was sealed. It does not mean the content is true or admissible."*
+- Fail detail strings: `Chunk {i+1} ({mm:ss}–{mm:ss} elapsed) does not match` (elapsed range, plus wall-clock IST range in smaller text), `Whole-file mismatch`, `Chunk count mismatch: expected {N}, found {M}`, `Anchor record lists chunks not in this pack`, and `Anchor record disagrees with this pack at chunk {i+1}` for `ANCHOR_MISMATCH`.
+- Hash display: truncated `abcd1234…ef56`, tap to expand to the full 64 chars.
+
+> Note: the UI shows chunk numbers 1-based for humans; all data structures are 0-based (`chunk_index`).
+
+---
+
+## 5. Data Contracts (TypeScript)
+
+All in `lib/types.ts`.
+
+### 5.1 Manifest
+
+```ts
+export type Hex64 = string; // ^[0-9a-f]{64}$
+
+export interface GpsFix {
+  lat: number;
+  lon: number;
+  accuracy_m: number;
+  captured_at: string;           // UTC ISO-8601 ms, 'Z'
+}
+
+export interface ManifestChunk {
+  index: number;                 // 0-based, contiguous
+  offset_bytes: number;          // start offset within the exported video file
+  size_bytes: number;
+  elapsed_ms_start: number;      // performance.now()/event.timeStamp-derived ms from recording start (0 for chunk 0)
+  elapsed_ms_end: number;        // round(e.timeStamp - t0); next chunk starts at previous end
+  sealed_at: string;             // UTC ISO-8601 ms, 'Z' (== AnchorRequest.timestamp)
+  chunk_hash: Hex64;
+  chained_hash: Hex64;
+  gps: GpsFix | null;
+  anchor: {
+    status: 'ANCHORED' | 'PENDING';
+    server_timestamp_ist: string | null;  // YYYY-MM-DDTHH:mm:ss.sss+05:30
+  };
+}
+
+export interface CaseManifest {
+  manifest_version: 1;
+  hash_spec_id: 'TEW-HASH-v1';
+  app_version: string;
+  case_id: string;               // UUID v4 lowercase (hash-bound, verbatim)
+  start_timestamp: string;       // UTC ISO-8601 ms, 'Z' (hash-bound, verbatim)
+  end_timestamp: string;         // UTC ISO-8601 ms, 'Z'
+  duration_ms: number;
+  timeslice_ms: 5000;
+  mime_type: string;             // exact string used by MediaRecorder
+  video_filename: string;        // evidence_<case_id>.<webm|mp4>
+  video_size_bytes: number;      // must equal Σ chunks[i].size_bytes
+  final_file_hash: Hex64;        // §3.3
+  chain_head: Hex64;             // == chunks[N-1].chained_hash
+  chunk_count: number;           // == chunks.length
+  chunks: ManifestChunk[];
+  device: {
+    device_type: 'Mobile/Browser';
+    user_agent: string;
+    make_model: string;          // captureDevice result or user-entered fallback
+  };
+  gps_start: GpsFix | null;      // local only; never anchored
+}
+```
+
+**Manifest validation (Verifier, before any hashing):** `manifest_version === 1`; `hash_spec_id === 'TEW-HASH-v1'`; all hashes match lowercase `HEX64`; `chunks.length === chunk_count > 0`; `index` values are `0..N-1`; `size_bytes` is a positive safe integer; `offset_bytes` is a non-negative safe integer (0 is required for chunk 0 because it is the start offset), and all computed end offsets remain safe integers; offsets are contiguous (`offset_{i+1} = offset_i + size_i`); `Σ size_bytes === video_size_bytes`; `chain_head` equals last chained hash; `case_id` matches lowercase UUID regex `^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`; timestamp fields match their declared ISO-8601 format and represent valid calendar dates/times (`Date.parse` is finite and round-trip validation rejects normalized impossible dates). `video_filename` matches `^evidence_<escaped-case_id>\\.(webm|mp4)$`. Any failure → input error.
+
+### 5.2 Anchor payloads
+
+```ts
+export interface AnchorRequest {         // POST /api/anchor — the ONLY data that leaves the device
+  case_id: string;
+  chunk_index: number;                   // integer ≥ 0
+  chunk_hash: Hex64;
+  chained_hash: Hex64;
+  timestamp: string;                     // client sealed_at, UTC ISO-8601 ms 'Z'
+}
+
+export interface AnchorResponse {
+  ok: true;
+  status: 'ANCHORED' | 'DUPLICATE';      // DUPLICATE = identical payload re-sent (safe retry)
+  case_id: string;
+  chunk_index: number;
+  server_timestamp_ist: string;          // YYYY-MM-DDTHH:mm:ss.sss+05:30
+}
+
+export interface AnchorError {
+  ok: false;
+  code: 'BAD_REQUEST' | 'UNKNOWN_FIELD' | 'CONFLICT' | 'RATE_LIMITED' | 'SERVER_ERROR';
+  message: string;
+}
+
+// GET /api/anchor?case_id=<uuid>  — used by the Verifier (hashes only);
+// construct the query with encodeURIComponent(case_id)
+export interface AnchorRecord {
+  case_id: string;
+  chunk_index: number;
+  chunk_hash: Hex64;
+  chained_hash: Hex64;
+  client_timestamp: string;
+  server_timestamp_ist: string;
+}
+export interface AnchorLookupResponse {
+  ok: true;
+  case_id: string;
+  records: AnchorRecord[];               // sorted by chunk_index asc; [] if unknown case
+}
+```
+
+### 5.3 Verification result
+
+```ts
+export type Verdict = 'AUTHENTIC' | 'ALTERED';
+
+export type FailureKind =
+  | 'CHUNK_HASH_MISMATCH'      // layout intact, bytes differ in chunk i
+  | 'CHUNK_COUNT_MISMATCH'     // truncated at a chunk boundary, or anchor has more chunks
+  | 'WHOLE_FILE_MISMATCH'      // re-encoded / trimmed / extra bytes; boundaries unalignable
+  | 'ANCHOR_MISMATCH';         // manifest hashes disagree with anchored hashes
+
+export interface ChunkMismatch {
+  index: number;                         // 0-based
+  elapsed_range_label: string;           // "00:10–00:15"
+  wall_clock_ist_range: string;          // "16:32:18–16:32:23 IST"
+  expected_chunk_hash: Hex64;
+  found_chunk_hash: Hex64;
+  expected_chained_hash: Hex64;
+  found_chained_hash: Hex64;
+}
+
+export interface VerificationResult {
+  verdict: Verdict;
+  case_id: string;
+  unchanged_since_ist: string | null;    // set when AUTHENTIC
+  time_source: 'ANCHOR' | 'DEVICE_CLOCK' | null;
+  failure: null | {
+    kind: FailureKind;
+    message: string;                     // exact UI string from §4
+    first_mismatch: ChunkMismatch | null;            // CHUNK_HASH_MISMATCH / ANCHOR_MISMATCH
+    count_mismatch: { expected: number; found: number } | null;
+    whole_file: { expected: Hex64; found: Hex64 } | null;
+  };
+  checks: {
+    whole_file_hash_match: boolean;
+    file_size_matches_manifest: boolean; // L === S
+    chunks_verified: number;             // verified before first failure (or N)
+    chunk_count_expected: number;
+    chunk_count_found: number | null;
+  };
+  anchor: {
+    status: 'MATCH' | 'PARTIAL' | 'MISMATCH' | 'UNREACHABLE' | 'NOT_FOUND';
+    records_checked: number;
+  };
+  found_file_hash: Hex64;                // shown for cross-check against PDF Page 2
+  duration_ms: number;                   // verification time (target < 3000)
+}
+```
+
+---
+
+## 6. Anchor Service (`app/api/anchor/route.ts`)
+
+### 6.1 Behaviour
+
+| Aspect | Rule |
+| --- | --- |
+| `POST` validation | Read with `await req.text()`, check `Buffer.byteLength(text, 'utf8') <= 1024` before parsing (otherwise 413). Content-Type must start with `application/json` (parameters such as `; charset=utf-8` are allowed). Parsed JSON must be a non-null plain object (not an array); exactly the 5 `AnchorRequest` keys (extra key → 400 `UNKNOWN_FIELD`); lowercase UUID; `chunk_index` must be a number and integer 0–100000; both hashes lowercase `HEX64`; `timestamp` must match `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$` and be a valid calendar date/time (`Date.parse` finite plus round-trip validation). |
+| Server time | `server_timestamp_ist` generated by the server at insert. Never accepted from the client. |
+| Idempotency | Primary key `(case_id, chunk_index)`. Same payload re-posted → 200 `DUPLICATE` with the **original** server timestamp. Different hashes for an existing key → 409 `CONFLICT`. **First write wins; records are never updated or deleted.** |
+| Body limit / media type | Body over 1024 UTF-8 bytes returns 413. Content-Type prefix must be `application/json` (parameters allowed). |
+| Rate limit | Best-effort in-memory 60 req/min per IP; not a security control. The client treats HTTP 429 as retryable. |
+| `GET ?case_id=` | Validate lowercase UUID; return `AnchorLookupResponse`. Read-only, hashes only. Client query encodes with `encodeURIComponent(case_id)`. |
+| Storage | **Supabase** table below (works on Vercel free tier). For local dev only, use an in-process `Map`; no SQLite or JSON-file fallback. |
+| Logging | Never log request bodies beyond `case_id` and `chunk_index`. |
+
+### 6.2 Table
+
+```sql
+create table anchors (
+  case_id              text        not null,
+  chunk_index          integer     not null,
+  chunk_hash           char(64)    not null,
+  chained_hash         char(64)    not null,
+  client_timestamp     text        not null,
+  server_timestamp_ist text        not null,
+  primary key (case_id, chunk_index)
+);
+```
+
+Stores hashes and timestamps only. No video, no GPS, no device data.
+
+### 6.3 Client retry (`lib/anchor-client.ts`)
+
+- Each chunk row carries `anchor_status: 'PENDING' | 'ANCHORING' | 'ANCHORED'`. The "queue" is simply `chunks where anchor_status ≠ 'ANCHORED'` in IndexedDB, so it survives reloads.
+- Send immediately after sealing. On failure/offline: UI shows `Saved locally — will anchor when online`; retry with backoff 1 s, 2 s, 4 s … capped at 30 s, and immediately on the `online` event and on app load.
+- `DUPLICATE` is treated as success. `CONFLICT` is surfaced as an error state (should never occur for an honest client).
+- UI states per chunk: `Anchoring…` → `Anchored ✔`.
+- Register `online` event listeners only inside `startRetryLoop()`; never register browser listeners at module import.
+
+---
+
+## 7. IndexedDB Schema (Dexie, `lib/storage.ts`)
+
+```ts
+export interface CaseRow {
+  case_id: string;                       // PK
+  start_timestamp: string;
+  end_timestamp: string | null;          // null while recording
+  duration_ms: number;
+  mime_type: string;
+  status: 'RECORDING' | 'COMPLETE';
+  chunk_count: number;
+  final_file_hash: Hex64 | null;
+  video_size_bytes: number | null;
+  gps_start: GpsFix | null;
+  device: CaseManifest['device'];
+  created_at: number;                    // epoch ms, for "newest first"
+}
+
+export interface ChunkRow {
+  case_id: string;                       // compound PK [case_id+chunk_index]
+  chunk_index: number;
+  blob: Blob;                            // raw chunk, local only
+  size_bytes: number;
+  elapsed_ms_start: number;              // previous chunk's elapsed end; 0 for chunk 0
+  elapsed_ms_end: number;                // round(e.timeStamp - t0)
+  sealed_at: string;
+  chunk_hash: Hex64;
+  chained_hash: Hex64;
+  gps: GpsFix | null;
+  anchor_status: 'PENDING' | 'ANCHORING' | 'ANCHORED';
+  server_timestamp_ist: string | null;
+  attempts: number;
+}
+
+// db.version(1).stores({
+//   cases:  'case_id, created_at, status',
+//   chunks: '[case_id+chunk_index], case_id, anchor_status',
+// });
+```
+
+- A chunk is written to IndexedDB **before** the counter increments and before anchoring.
+- Recovery: `CaseRow.status === 'RECORDING'` on app load means an interrupted recording. Finalize from stored chunks (assemble, hash, mark `COMPLETE`) with no re-hashing of chunk values already stored; recompute the final file hash only.
+- Chunks are read back **ordered by `chunk_index`** for every assembly.
+
+---
+
+## 8. Evidence Pack Export
+
+Generated client-side with **JSZip**, **STORE** (no compression) so video bytes pass through untouched. Download name: `EvidencePack_<case_id>.zip`.
+
+`buildManifest(caseRow, chunks, makeModel)` sets `manifest.device.make_model = makeModel || caseRow.device.make_model`; there is no `state?` parameter. `buildManifest` and `verifyEvidence` are pure functions and NEVER import or call Dexie (`lib/storage.ts`), so their tests run in Vitest's Node environment without `fake-indexeddb`.
+
+```
+EvidencePack_<case_id>.zip
+├── evidence_<case_id>.webm              # exact bytes of new Blob(chunks in index order); .mp4 if mime is mp4
+├── manifest.json                        # CaseManifest (JSON.stringify(m, null, 2))
+└── BSA_Section63_Evidence_Pack.pdf      # 3 pages for typical demo recordings (<=10 chunks); spills cleanly beyond that
+```
+
+**Export procedure (`lib/export.ts`):**
+1. Load `CaseRow` + `ChunkRow[]` ordered by index; assert contiguous indexes.
+2. Assemble `video_blob`; recompute `final_file_hash`; assert equals `CaseRow.final_file_hash`.
+3. Refresh each chunk's anchor info from IndexedDB (`ANCHORED` + `server_timestamp_ist`, else `PENDING`).
+4. Compute offsets; build `CaseManifest`; run the §5.1 validation on it.
+5. Build PDF (§9) using the same manifest object (single data source for PDF and JSON). Warn before export if any chunk is `PENDING`.
+6. Zip and trigger download. No network call is made.
+
+**Spec alignment:** filenames follow `docs/specs.md` §3 (`evidence_<case_id>.webm`, `BSA_Section63_Evidence_Pack.pdf`).
+
+---
+
+## 9. PDF Generation (`lib/pdf.ts`)
+
+- Library: `jsPDF` + `jspdf-autotable` (client-side only; no network). A4, portrait.
+- Construct with `new jsPDF({ compress: false })` so PDF tests can reliably assert extracted text, including full 64-character hashes.
+- Input: `CaseManifest` + `StateCode` + `makeModel` (editable text fallback from the export screen).
+- Footer on **every** page, verbatim: `Prepared to assist compliance with BSA 2023 s.63. Admissibility is decided solely by the court.` Draw footers in a final loop over all pages.
+- Prohibited strings (unit-tested against the generated text): `court-proof`, `legally valid`, `guaranteed admissible`, `certified by law`.
+
+```ts
+export type StateCode = 'DL' | 'MH' | 'KA' | 'MP';
+
+export interface StateConfig {
+  label: string;                    // dropdown label
+  courtHeaderLine1: string;
+  courtHeaderLine2: string;         // includes blank "______"
+  cyberCellLabel: string;           // state cyber-cell line or portal
+  cyberCellValue: string | null;    // null until a human verifies the value and records its official source URL
+}
+
+// lib/state-config.ts — single constant; default 'DL'
+export const STATE_CONFIG: Record<StateCode, StateConfig> = { /* 4 entries per docs/specs.md §4 */ };
+export const NATIONAL_HELPLINES = [
+  { label: 'National Women Helpline', value: '181' },
+  { label: 'Emergency', value: '112' },
+  { label: 'National Cyber Crime Helpline', value: '1930' },
+] as const;
+```
+
+| Page | Content | Source of values |
+| --- | --- | --- |
+| 1 | Label `Cover sheet (template, not a court form)`; state cause-title header, blank Case/FIR No., Petitioner/Complainant, Respondent/Accused lines, title `ELECTRONIC EVIDENCE — CERTIFICATE UNDER SECTION 63(4)(c), BSA 2023`, national helplines, and verified state helpline only when available | `STATE_CONFIG[state]` only. **State changes nothing on Pages 2–3.** |
+| 2 | Caption `To be filled by the Party`; Part A: Device Type, Make/Model, SHA-256 value (= `manifest.final_file_hash`), algorithm, Date `DD/MM/YYYY` IST, Time `HH:MM:SS` IST (from `start_timestamp`), GPS (`gps_start` or `Not captured`), notice `Date, time, GPS and device are reported by the recording device and are not independently verified.`; statutory Schedule wording as human-supplied constants; blank lines for personal fields | Manifest plus verbatim Schedule constants supplied by a human; Copilot must never invent statutory wording |
+| 3 | Heading `Hash Report (enclosure)`; table `#`, Time range (elapsed), full 64-hex Chunk SHA-256 and Chained SHA-256, Anchored (Y/N + IST time); bottom: Part B caption `Expert`, fully blank with Hash value, Hash algorithm, Device particulars and other lines | Manifest; Part B has no auto-fill |
+
+**Required anchor description in PDF (Page 3, under the table):** *"Anchor times are entries in an external timestamp record kept on a third-party service. They are not issued by a notary or a trusted timestamping authority."*
+
+---
+
+## 10. Folder Structure
+
+```
+tamper-evident-witness/
+├── app/
+│   ├── layout.tsx                  # mobile-first shell, PWA manifest link
+│   ├── page.tsx                    # Screen 1: Record            (route "/")
+│   ├── library/page.tsx            # Screen 2: Case Library & Export  ("/library")
+│   ├── verify/page.tsx             # Screen 3: Public Verify     ("/verify", no auth)
+│   └── api/
+│       └── anchor/route.ts         # POST (anchor) + GET (lookup); hashes only
+├── components/
+│   ├── record/
+│   │   ├── RecordButton.tsx
+│   │   ├── SealCounter.tsx         # "Pieces sealed: N ✔"
+│   │   ├── AnchorStatus.tsx        # Anchoring… / Anchored ✔ / Saved locally…
+│   │   └── IstClock.tsx            # IST stamp + silent GPS indicator
+│   ├── library/
+│   │   ├── CaseCard.tsx
+│   │   ├── HashChain.tsx           # 🔒 → 🔒 → 🔒, tap for index + truncated hash
+│   │   ├── ExportChecklist.tsx     # 3 steps, all must be ticked
+│   │   └── StateSelect.tsx         # DL / MH / KA / MP, default DL
+│   └── verify/
+│       ├── DropZone.tsx            # ZIP or video + manifest.json
+│       ├── VerdictCard.tsx         # ✅ / ❌ + fixed note
+│       └── MismatchDetail.tsx      # chunk range, expected vs found (expandable)
+├── lib/
+│   ├── crypto.ts                   # sha256Hex, concatBytes, chainHash (ONLY hashing code)
+│   ├── recorder.ts                 # MIME fallback, MediaRecorder, serial sealing queue
+│   ├── storage.ts                  # Dexie schema, CaseRow/ChunkRow helpers
+│   ├── anchor-client.ts            # POST/GET /api/anchor, retry + backoff
+│   ├── anchor-store.ts             # Supabase in production; Map-only local dev
+│   ├── device.ts                   # captureDevice(): high-entropy model or ''
+│   ├── verify.ts                   # §4 algorithm → VerificationResult
+│   ├── export.ts                   # manifest builder + JSZip packaging
+│   ├── pdf.ts                      # 3-page BSA PDF
+│   ├── state-config.ts             # STATE_CONFIG + NATIONAL_HELPLINES
+│   ├── time.ts                     # IST formatting helpers
+│   ├── types.ts                    # all interfaces in §5 and §7
+│   └── __tests__/
+│       ├── crypto.test.ts          # golden vectors (§3.5)
+│       ├── verify.test.ts          # tamper matrix (§11)
+│       └── pdf.test.ts             # page count, footer, prohibited phrases
+├── supabase/
+│   └── schema.sql                  # anchors table
+├── scripts/                        # small local demo/test utilities
+├── demo-backup/                    # offline demo artifacts and FALLBACKS.md
+├── public/manifest.webmanifest     # PWA metadata
+├── .env.local                      # SUPABASE_URL, SUPABASE_SERVICE_KEY (server only)
+├── .env.example                    # variable names only; no secrets
+├── .github/
+│   └── copilot-instructions.md
+└── docs/
+    ├── specs.md
+    ├── docs/ARCHITECTURE.md
+    ├── tasks.md
+    └── copilot_prompts.md
+```
+
+No additional screens, settings pages, or dashboards.
+
+---
+
+## 11. Verification Steps for Implementers
+
+**A. Crypto lock (before UI).** `crypto.test.ts` passes all §3.5 vectors.
+
+**B. Round-trip.** Record about 8 s, export, drop the unmodified pack on `/verify`. Expect AUTHENTIC; `found_file_hash` equals PDF Page 2 hash and `manifest.final_file_hash`.
+
+**C. Tamper matrix (`verify.test.ts` and manual).**
+
+| Mutation | Expected |
+| --- | --- |
+| Flip one byte inside chunk 1 | `ALTERED`, `CHUNK_HASH_MISMATCH`, first mismatch index 1 |
+| Swap two chunks' bytes | `ALTERED`, `CHUNK_HASH_MISMATCH` at first swapped index |
+| Truncate file exactly at a chunk offset | `ALTERED`, `CHUNK_COUNT_MISMATCH` (expected N, found k) |
+| Truncate mid-chunk / trim in a video editor | `ALTERED`, `WHOLE_FILE_MISMATCH` |
+| Append bytes | `ALTERED`, `WHOLE_FILE_MISMATCH` |
+| WhatsApp / re-encode | `ALTERED`, `WHOLE_FILE_MISMATCH` |
+| Edit video **and** regenerate a self-consistent manifest | `ALTERED`, `ANCHOR_MISMATCH` (needs anchor reachable) |
+| Rename file only | `AUTHENTIC` (bytes unchanged; filename is not checked) |
+| Unmodified file, anchor offline | `AUTHENTIC`, `anchor.status = 'UNREACHABLE'`, sub-line `No independent time record matched this pack.` |
+| Edit manifest `chunk_hash` only | `ALTERED` (first failing chunk) |
+| Fresh self-consistent case with no anchor record | `AUTHENTIC`, `anchor.status = 'NOT_FOUND'`, device-clock label and sub-line `No independent time record matched this pack.` |
+| Anchor lists an extra index / squatted pending index | `ALTERED`; extra index message `Anchor record lists chunks not in this pack`; matching-index disagreement `Anchor record disagrees with this pack at chunk {i+1}` |
+| ZIP contains two video files | Inline input error; no verdict |
+| Invalid/zero/unsafe/fractional size or offset, uppercase hash, or invalid UUID/timestamp | Inline input error; no verdict |
+| 0-byte video; N=1 truncation; duplicate-chunk bytes; last-chunk byte flip | `ALTERED` with `WHOLE_FILE_MISMATCH` for the empty video; applicable count/hash mismatch otherwise |
+| Boundary truncation plus an earlier chunk flip | `CHUNK_COUNT_MISMATCH` by precedence |
+| Anchor lookup timeout | Bounded by 2 s; continue with `UNREACHABLE` and non-MATCH sub-line |
+| PARTIAL anchor response | Show `k of N chunks anchored` and non-MATCH sub-line |
+
+No mutation may ever produce a false AUTHENTIC.
+
+**D. Privacy audit.** Audit requests with a body or cross-origin during record, export and verify. Application requests must only be `POST/GET /api/anchor` with sub-1 KB JSON bodies of the 5 allowed fields (POST) or an encoded `case_id` query (GET). Request payload contains no video, GPS, UA or device data. Also search for `sendBeacon`, `XMLHttpRequest`, `WebSocket`, and `EventSource`.
+
+**E. Offline.** Airplane mode while recording: counter keeps incrementing, status shows `Saved locally — will anchor when online`; reconnect → all chunks reach `ANCHORED` without duplicates (`DUPLICATE` is acceptable on retry).
+
+**F. Performance.** Verify of a file within the tested ceiling (about 3 minutes / 60 MB) reports `duration_ms < 3000` on the demo laptop; lookup runs in parallel with a 2 s timeout.
+
+**Required automated test cases:**
+- `crypto.test.ts`: all five unchanged golden vectors; subarray view equals copied bytes; empty input hash; `chainHash` throws for null and uppercase previous hash; Blob and Uint8Array hash paths agree.
+- `verify.test.ts`: every matrix row above, including the fresh-case/anchor-squat cases, ambiguous ZIP, invalid fields, 0-byte input, N=1 truncation, duplicate chunks, last-chunk flip, precedence, bounded lookup, and PARTIAL count.
+- `pdf.test.ts`: full 64-character hashes in returned bytes, footer on every page, banned phrases and empty-value strings absent, Part B constant across inputs, Page 2 notice, Pages 2–3 identical across states, Latin-only make_model, and documented/tested 10-, 11-, and 25-chunk page behavior.
+
+---
+
+## 12. Open Items & Risks (Flagged, Not Solved)
+
+1. **Browser MIME variance.** iOS Safari records MP4 only; extension and `mime_type` follow §2.1. The demo uses Chrome/Android (WebM) unless tested otherwise. Fragmented-MP4 chunk concatenation must be verified on the demo device before relying on it.
+2. **Stop-tail chunk.** A non-empty partial final chunk is sealed; count at stop time `t` is `⌈t/5⌉`. Demo records about 8 s to produce 2 chunks.
+3. **Anchor trust.** Free-tier log, not a TSA. Hash-only, first-write-wins, no deletes. Fresh-case forgery and anchor squatting can produce misleading outcomes; extra anchor indexes fail with an explicit false-alarm message. Authentication is out of scope.
+4. **Device clock.** `start_timestamp` and `sealed_at` come from the device and are untrusted; the anchor's server time is the only independent time reference. Verifier output labels the source.
+5. **Manifest is unsigned.** There is no signing key (no accounts, by scope). Protection against a rewritten manifest relies entirely on the anchor comparison.
+6. **Large files.** One-shot hashing and export copies consume memory; tested ceiling is about 3 minutes / 60 MB.
+7. **State helplines and statutory Schedule text.** A human must verify state cyber-cell values and supply exact Schedule wording as constants before PDF implementation. Include official source URL comments. Omit unverified state lines; print national helplines only.
+8. **Input errors vs. verdicts.** Malformed manifests/files are reported as input errors, not a third verdict, to preserve `docs/specs.md`'s exactly-two-outputs rule.
+9. **Added read endpoint.** `GET /api/anchor` is the minimal mechanism for `docs/specs.md` §3's "may also query the anchor endpoint to confirm anchored hashes match". It returns hashes only.
+10. **Deployment readiness.** Use the production Vercel alias (not preview URLs behind Vercel Authentication), pre-warm `GET /api/anchor`, confirm Supabase is not paused, and set the function region to Mumbai.
+11. **Browser lifecycle.** Chrome Android can pause `dataavailable` while the screen is locked; request wake lock best-effort and finalize on errors/unplanned stop.
+12. **SSR.** No browser API at module scope; use `'use client'` on interactive components and touch browser APIs only in handlers or `useEffect`.
