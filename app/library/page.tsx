@@ -1,52 +1,105 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { assembleVideo, buildManifest } from '../../lib/export';
+import { useCallback, useEffect, useState } from 'react';
+import CaseCard from '../../components/library/CaseCard';
+import ExportChecklist from '../../components/library/ExportChecklist';
+import StateSelect from '../../components/library/StateSelect';
+import { startRetryLoop, retryPending } from '../../lib/anchor-client';
+import { exportEvidencePack } from '../../lib/export';
 import { getChunksOrdered, listCases } from '../../lib/storage';
-import { formatIst, formatIstDate } from '../../lib/time';
-import type { CaseRow } from '../../lib/types';
+import { DEFAULT_STATE, type StateCode } from '../../lib/state-config';
+import type { CaseRow, ChunkRow } from '../../lib/types';
 
-interface DownloadCase {
+interface LibraryCase {
   row: CaseRow;
-  videoUrl: string;
-  manifestUrl: string;
-  error: string | null;
+  chunks: ChunkRow[];
+}
+
+interface CaseEntryProps {
+  entry: LibraryCase;
+}
+
+function CaseEntry({ entry }: CaseEntryProps) {
+  const [state, setState] = useState<StateCode>(DEFAULT_STATE);
+  const [makeModel, setMakeModel] = useState(entry.row.device.make_model);
+  const [checklistComplete, setChecklistComplete] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
+  const [exportMessage, setExportMessage] = useState('');
+
+  const handleChecklistChange = useCallback((complete: boolean) => {
+    setChecklistComplete(complete);
+  }, []);
+
+  const handleExport = async () => {
+    setExporting(true);
+    setExportError('');
+    setExportMessage('');
+    try {
+      await exportEvidencePack(entry.row.case_id, state, makeModel);
+      setExportMessage('Evidence Pack downloaded');
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Evidence Pack could not be exported.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <li>
+      <CaseCard row={entry.row} chunks={entry.chunks} />
+      <ExportChecklist onCompleteChange={handleChecklistChange} />
+      <StateSelect
+        state={state}
+        makeModel={makeModel}
+        onStateChange={setState}
+        onMakeModelChange={setMakeModel}
+      />
+      <button
+        type="button"
+        disabled={!checklistComplete || exporting || entry.row.status !== 'COMPLETE'}
+        onClick={() => void handleExport()}
+        style={{ minHeight: 48, marginTop: 12 }}
+      >
+        {exporting ? 'Preparing Evidence Pack…' : 'Export Evidence Pack'}
+      </button>
+      {exportError && <p role="alert">{exportError}</p>}
+      {exportMessage && <p role="status">{exportMessage}</p>}
+    </li>
+  );
 }
 
 export default function LibraryPage() {
-  const [cases, setCases] = useState<DownloadCase[]>([]);
+  const [cases, setCases] = useState<LibraryCase[]>([]);
   const [message, setMessage] = useState('Loading cases…');
+
+  const refreshCaseChunks = useCallback(async (caseId: string) => {
+    const chunks = await getChunksOrdered(caseId);
+    setCases(current => current.map(entry => (
+      entry.row.case_id === caseId ? { ...entry, chunks } : entry
+    )));
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    const objectUrls: string[] = [];
+
+    const stopRetryLoop = startRetryLoop(update => {
+      if (!cancelled) {
+        void refreshCaseChunks(update.caseId);
+      }
+    });
+    void retryPending().catch(() => undefined);
+
     void (async () => {
       try {
         const rows = await listCases();
-        const downloads = await Promise.all(rows.map(async row => {
-          try {
-            const video = await assembleVideo(row.case_id);
-            const chunks = await getChunksOrdered(row.case_id);
-            const manifest = await buildManifest(row, chunks, row.device.make_model);
-            const videoUrl = URL.createObjectURL(video);
-            const manifestUrl = URL.createObjectURL(new Blob(
-              [JSON.stringify(manifest, null, 2)],
-              { type: 'application/json' },
-            ));
-            objectUrls.push(videoUrl, manifestUrl);
-            return { row, videoUrl, manifestUrl, error: null };
-          } catch (error) {
-            return {
-              row,
-              videoUrl: '',
-              manifestUrl: '',
-              error: error instanceof Error ? error.message : 'Case files could not be prepared.',
-            };
-          }
-        }));
+        const libraryCases = await Promise.all(rows.map(async row => ({
+          row,
+          chunks: await getChunksOrdered(row.case_id),
+        })));
         if (!cancelled) {
-          setCases(downloads);
-          setMessage(downloads.length === 0 ? 'No cases recorded yet.' : '');
+          setCases(libraryCases);
+          setMessage(libraryCases.length === 0 ? 'No cases recorded yet.' : '');
         }
       } catch (error) {
         if (!cancelled) {
@@ -57,31 +110,18 @@ export default function LibraryPage() {
 
     return () => {
       cancelled = true;
-      objectUrls.forEach(url => URL.revokeObjectURL(url));
+      stopRetryLoop();
     };
-  }, []);
+  }, [refreshCaseChunks]);
 
   return (
     <main>
       <h1>Case Library</h1>
       {message && <p role="status">{message}</p>}
+      <p>Export soon; browser storage can be cleared.</p>
       <ul>
-        {cases.map(({ row, videoUrl, manifestUrl, error }) => (
-          <li key={row.case_id}>
-            <h2>{formatIstDate(row.start_timestamp)} {formatIst(row.start_timestamp)} IST</h2>
-            <p>{row.chunk_count} chunks</p>
-            {error
-              ? <p role="alert">{error}</p>
-              : (
-                <p>
-                  <a href={videoUrl} download={`evidence_${row.case_id}.${row.mime_type.toLowerCase().includes('mp4') ? 'mp4' : 'webm'}`}>
-                    Download video
-                  </a>
-                  {' · '}
-                  <a href={manifestUrl} download="manifest.json">Download manifest.json</a>
-                </p>
-              )}
-          </li>
+        {cases.map(entry => (
+          <CaseEntry key={entry.row.case_id} entry={entry} />
         ))}
       </ul>
     </main>

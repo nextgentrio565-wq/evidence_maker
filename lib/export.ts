@@ -1,8 +1,11 @@
 import packageJson from '../package.json';
+import JSZip from 'jszip';
+import { buildEvidencePdf } from './pdf';
 import { getChunksOrdered, listCases } from './storage';
 import { validateManifest } from './verify';
 import { sha256Hex } from './crypto';
 import type { CaseManifest, CaseRow, ChunkRow } from './types';
+import type { StateCode } from './state-config';
 
 function assertContiguousChunks(caseRow: CaseRow, chunks: ChunkRow[]): void {
   if (chunks.length === 0) {
@@ -97,4 +100,50 @@ export async function assembleVideo(caseId: string): Promise<Blob> {
   }
   assertContiguousChunks(caseRow, chunks);
   return new Blob(chunks.map(chunk => chunk.blob), { type: caseRow.mime_type });
+}
+
+export async function exportEvidencePack(
+  caseId: string,
+  state: StateCode,
+  makeModel: string,
+): Promise<void> {
+  const [cases, chunks] = await Promise.all([listCases(), getChunksOrdered(caseId)]);
+  const caseRow = cases.find(row => row.case_id === caseId);
+  if (!caseRow || caseRow.status !== 'COMPLETE') {
+    throw new Error('Completed case was not found.');
+  }
+
+  const manifest = await buildManifest(caseRow, chunks, makeModel);
+  const latestChunks = await getChunksOrdered(caseId);
+  if (latestChunks.length !== manifest.chunks.length
+    || latestChunks.some((chunk, index) => chunk.case_id !== caseId || chunk.chunk_index !== index)) {
+    throw new Error('STORAGE_CORRUPTION: chunk indexes changed during export.');
+  }
+
+  manifest.chunks.forEach((manifestChunk, index) => {
+    const chunk = latestChunks[index];
+    const hasAnchor = chunk.anchor_status === 'ANCHORED'
+      && chunk.server_timestamp_ist !== null;
+    manifestChunk.anchor = {
+      status: hasAnchor ? 'ANCHORED' : 'PENDING',
+      server_timestamp_ist: hasAnchor ? chunk.server_timestamp_ist : null,
+    };
+  });
+
+  const video = new Blob(chunks.map(chunk => chunk.blob), { type: caseRow.mime_type });
+  const pdf = await buildEvidencePdf(manifest, state, manifest.device.make_model);
+  const archive = new JSZip();
+  archive.file(manifest.video_filename, video, { compression: 'STORE' });
+  archive.file('manifest.json', JSON.stringify(manifest, null, 2));
+  archive.file('BSA_Section63_Evidence_Pack.pdf', pdf, { compression: 'STORE' });
+
+  const zipBlob = await archive.generateAsync({ type: 'blob', compression: 'STORE' });
+  const objectUrl = URL.createObjectURL(zipBlob);
+  const downloadLink = document.createElement('a');
+  downloadLink.href = objectUrl;
+  downloadLink.download = `EvidencePack_${caseId}.zip`;
+  document.body.append(downloadLink);
+  downloadLink.click();
+  downloadLink.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
