@@ -27,6 +27,16 @@ export default function VerdictCard({
       {authentic && result.time_source === 'DEVICE_CLOCK' && (
         <p>device clock, not independently anchored</p>
       )}
+      {authentic && (
+        <div className="mismatch-detail">
+          <details>
+            <summary>
+              Found file SHA-256: {result.found_file_hash.slice(0, 8)}…{result.found_file_hash.slice(-4)}
+            </summary>
+            <code>{result.found_file_hash}</code>
+          </details>
+        </div>
+      )}
       {!authentic && <MismatchDetail result={result} />}
       {result.anchor.status !== 'MATCH' && (
         <p>No independent time record matched this pack.</p>

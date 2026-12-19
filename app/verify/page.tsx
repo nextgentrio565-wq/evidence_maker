@@ -4,8 +4,7 @@ import { useState } from 'react';
 import DropZone from '../../components/verify/DropZone';
 import VerdictCard from '../../components/verify/VerdictCard';
 import { lookupAnchors } from '../../lib/anchor-client';
-import { readEvidenceInput, verifyEvidence } from '../../lib/verify';
-import { formatIst } from '../../lib/time';
+import { authenticResultTitle, readEvidenceInput, verifyEvidence } from '../../lib/verify';
 import type { VerificationResult } from '../../lib/types';
 
 export default function VerifyPage() {
@@ -49,7 +48,7 @@ export default function VerifyPage() {
       {result && (
         <VerdictCard
           result={result}
-          authenticTitle={`✅ Authentic — Unchanged since ${formatIst(result.unchanged_since_ist ?? '')} IST`}
+          authenticTitle={authenticResultTitle(result)}
           alteredTitle="❌ Altered — Hash mismatch detected"
         />
       )}

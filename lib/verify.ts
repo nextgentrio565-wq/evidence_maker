@@ -32,6 +32,15 @@ export type EvidenceInput =
   | { ok: false; input_error: string }
   | { ok: true; video: ArrayBuffer; manifest: unknown };
 
+export function authenticResultTitle(
+  result: Pick<VerificationResult, 'verdict' | 'unchanged_since_ist'>,
+): string {
+  if (result.verdict !== 'AUTHENTIC' || result.unchanged_since_ist === null) {
+    return '';
+  }
+  return `✅ Authentic — Unchanged since ${formatIst(result.unchanged_since_ist)} IST`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

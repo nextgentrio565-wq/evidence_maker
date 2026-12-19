@@ -4,6 +4,7 @@ import { chainHash, sha256Hex } from '../crypto';
 import { buildManifest } from '../export';
 import {
   anchorStatusMessage,
+  authenticResultTitle,
   noIndependentAnchorMessage,
   readEvidenceInput,
   verifyEvidence,
@@ -103,6 +104,15 @@ async function verify(fixture: Fixture, lookup?: AnchorLookupResponse | null) {
     lookupAnchors: async () => lookup === undefined ? lookupFor(fixture.manifest) : lookup,
   });
 }
+
+describe('verification result display', () => {
+  it('does not format a missing unchanged-since time for altered results', () => {
+    expect(authenticResultTitle({
+      verdict: 'ALTERED',
+      unchanged_since_ist: null,
+    })).toBe('');
+  });
+});
 
 describe('verifyEvidence tamper matrix', () => {
   it('builds a manifest from ordered chunks and detects corrupted stored video bytes', async () => {
