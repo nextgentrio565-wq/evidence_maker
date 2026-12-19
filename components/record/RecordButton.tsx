@@ -10,9 +10,9 @@ export default function RecordButton({ recording, busy, onClick }: RecordButtonP
   return (
     <button
       type="button"
+      className={`record-button${recording ? ' recording' : ''}`}
       onClick={onClick}
       disabled={busy}
-      style={{ minHeight: 64, minWidth: 180 }}
     >
       {busy ? 'Please wait…' : recording ? 'Stop recording' : 'Start recording'}
     </button>

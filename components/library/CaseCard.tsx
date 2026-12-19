@@ -17,9 +17,9 @@ export default function CaseCard({ row, chunks }: CaseCardProps) {
   const anchorTime = lastChunk?.server_timestamp_ist;
 
   return (
-    <article>
+    <article className="case-card">
       <h2>{formatIstDate(row.start_timestamp)} at {formatIst(row.start_timestamp)} IST</h2>
-      <dl>
+      <dl className="case-meta">
         <div>
           <dt>Duration</dt>
           <dd>{formatElapsed(row.duration_ms)}</dd>

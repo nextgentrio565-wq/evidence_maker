@@ -26,10 +26,10 @@ export default function ExportChecklist({ onCompleteChange }: ExportChecklistPro
   };
 
   return (
-    <fieldset>
+    <fieldset className="checklist">
       <legend>Safe Pen-Drive Export Guide</legend>
       {CHECKLIST_ITEMS.map((item, index) => (
-        <label key={item} style={{ display: 'block', minHeight: 48, padding: '8px 0' }}>
+        <label className="checklist-label" key={item}>
           <input
             type="checkbox"
             checked={checked[index] ?? false}

@@ -15,12 +15,13 @@ export default function DropZone({ disabled, onFiles }: DropZoneProps) {
 
   return (
     <div
+      className="drop-zone"
       onDragOver={event => event.preventDefault()}
       onDrop={handleDrop}
       aria-label="Evidence file selection"
     >
       <p>Drop an Evidence Pack ZIP, or select a video and manifest.json.</p>
-      <label>
+      <label className="file-label">
         Choose files
         <input
           type="file"

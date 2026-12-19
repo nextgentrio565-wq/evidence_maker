@@ -57,14 +57,14 @@ function CaseEntry({ entry }: CaseEntryProps) {
       />
       <button
         type="button"
+        className="export-button"
         disabled={!checklistComplete || exporting || entry.row.status !== 'COMPLETE'}
         onClick={() => void handleExport()}
-        style={{ minHeight: 48, marginTop: 12 }}
       >
         {exporting ? 'Preparing Evidence Pack…' : 'Export Evidence Pack'}
       </button>
-      {exportError && <p role="alert">{exportError}</p>}
-      {exportMessage && <p role="status">{exportMessage}</p>}
+      {exportError && <p className="inline-message error" role="alert">{exportError}</p>}
+      {exportMessage && <p className="inline-message" role="status">{exportMessage}</p>}
     </li>
   );
 }
@@ -117,10 +117,10 @@ export default function LibraryPage() {
 
   return (
     <main>
-      <h1>Case Library</h1>
-      {message && <p role="status">{message}</p>}
+      <h1 className="screen-heading">Case Library</h1>
+      {message && <p className="muted" role="status">{message}</p>}
       <p>Export soon; browser storage can be cleared.</p>
-      <ul>
+      <ul className="library-list">
         {cases.map(entry => (
           <CaseEntry key={entry.row.case_id} entry={entry} />
         ))}

@@ -18,7 +18,7 @@ function labelFor(status: ChunkRow['anchor_status']): string {
 
 export default function AnchorStatus({ statuses }: AnchorStatusProps) {
   return (
-    <ul>
+    <ul className="anchor-list" aria-label="Chunk anchor status">
       {statuses.map(({ chunkIndex, status }) => (
         <li key={chunkIndex}>Chunk {chunkIndex + 1}: {labelFor(status)}</li>
       ))}

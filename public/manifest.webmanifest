@@ -1,0 +1,16 @@
+{
+  "name": "Evidence Maker",
+  "short_name": "Evidence Maker",
+  "description": "Tamper-evident witness",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f8f5",
+  "theme_color": "#17212b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

@@ -76,17 +76,33 @@ export default function Home() {
   };
 
   return (
-    <main>
-      <h1>Record</h1>
-      <video ref={videoRef} muted playsInline autoPlay />
-      <RecordButton recording={recording} busy={busy} onClick={() => void handleClick()} />
-      <SealCounter count={count} />
-      <AnchorStatus statuses={Object.entries(statuses).map(([chunkIndex, status]) => ({
-        chunkIndex: Number(chunkIndex),
-        status,
-      })).sort((a, b) => a.chunkIndex - b.chunkIndex)} />
-      <IstClock />
-      {message && <p role="status">{message}</p>}
+    <main className="record-screen">
+      <h1 className="screen-heading">Record</h1>
+      <video className="camera-preview" ref={videoRef} muted playsInline autoPlay />
+      <section className="record-controls" aria-label="Recording controls">
+        {recording && <p className="recording-line"><span className="record-dot" />Recording</p>}
+        <RecordButton recording={recording} busy={busy} onClick={() => void handleClick()} />
+        <SealCounter count={count} />
+        <p className="small-status"><IstClock /><span className="gps-dot">GPS</span></p>
+        {message && <p className="input-error" role="status">{message}</p>}
+      </section>
+      <section>
+        <div className={`anchor-banner ${Object.values(statuses).some(status => status === 'PENDING')
+          ? 'pending'
+          : Object.keys(statuses).length > 0 && Object.values(statuses).every(status => status === 'ANCHORED')
+            ? 'anchored'
+            : ''}`}>
+          {Object.values(statuses).some(status => status === 'PENDING')
+            ? 'Saved locally — will anchor when online'
+            : Object.keys(statuses).length > 0 && Object.values(statuses).every(status => status === 'ANCHORED')
+              ? 'Anchored ✔'
+              : ' '}
+        </div>
+        <AnchorStatus statuses={Object.entries(statuses).map(([chunkIndex, status]) => ({
+          chunkIndex: Number(chunkIndex),
+          status,
+        })).sort((a, b) => a.chunkIndex - b.chunkIndex)} />
+      </section>
     </main>
   );
 }

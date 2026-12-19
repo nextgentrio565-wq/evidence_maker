@@ -13,5 +13,5 @@ export default function IstClock() {
     return () => window.clearInterval(timer);
   }, []);
 
-  return <p>IST {now ? formatIst(now) : '--:--:--'}</p>;
+  return <span>IST {now ? formatIst(now) : '--:--:--'}</span>;
 }

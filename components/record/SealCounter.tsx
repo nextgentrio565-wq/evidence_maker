@@ -5,5 +5,5 @@ interface SealCounterProps {
 }
 
 export default function SealCounter({ count }: SealCounterProps) {
-  return <p>Pieces sealed: {count} ✔</p>;
+  return <p className="seal-counter">Pieces sealed: {count} ✔</p>;
 }

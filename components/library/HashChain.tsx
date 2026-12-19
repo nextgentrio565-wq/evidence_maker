@@ -13,24 +13,26 @@ export default function HashChain({ chunks }: HashChainProps) {
 
   return (
     <section aria-label="Hash chain">
-      <div style={{ overflowX: 'auto', whiteSpace: 'nowrap' }}>
+      <div className="hash-chain">
+        <div className="hash-chain-row">
         {chunks.map((chunk, index) => (
-          <span key={chunk.chunk_index}>
-            {index > 0 && <span aria-hidden="true"> → </span>}
+          <span key={chunk.chunk_index} className="hash-chain-row">
+            {index > 0 && <span className="hash-arrow" aria-hidden="true">→</span>}
             <button
               type="button"
+              className="hash-block"
               aria-label={`Chunk ${index + 1}`}
               aria-pressed={selectedIndex === index}
               onClick={() => setSelectedIndex(index)}
-              style={{ minWidth: 48, minHeight: 48 }}
             >
               🔒
             </button>
           </span>
         ))}
+        </div>
       </div>
       {selectedChunk && (
-        <p role="status">
+        <p className="hash-detail" role="status">
           Chunk {selectedChunk.chunk_index + 1}: {selectedChunk.chunk_hash.slice(0, 8)}…{selectedChunk.chunk_hash.slice(-4)}
         </p>
       )}
