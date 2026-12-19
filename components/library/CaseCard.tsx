@@ -19,6 +19,9 @@ export default function CaseCard({ row, chunks }: CaseCardProps) {
   return (
     <article className="case-card">
       <h2>{formatIstDate(row.start_timestamp)} at {formatIst(row.start_timestamp)} IST</h2>
+      {row.capture_source === 'IMPORTED' && (
+        <p>Imported from existing storage — integrity is proven since sealing, not original capture.</p>
+      )}
       <dl className="case-meta">
         <div>
           <dt>Duration</dt>

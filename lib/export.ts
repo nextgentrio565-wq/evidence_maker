@@ -7,6 +7,23 @@ import { sha256Hex } from './crypto';
 import type { CaseManifest, CaseRow, ChunkRow } from './types';
 import type { StateCode } from './state-config';
 
+function extensionForMimeType(mimeType: string): string {
+  const normalizedType = mimeType.toLowerCase().split(';')[0];
+  const extensionByMimeType: Record<string, string> = {
+    'video/webm': 'webm',
+    'video/mp4': 'mp4',
+    'video/quicktime': 'mov',
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+  };
+  const extension = extensionByMimeType[normalizedType];
+  if (!extension) {
+    throw new Error('The stored media type cannot be exported.');
+  }
+  return extension;
+}
+
 function assertContiguousChunks(caseRow: CaseRow, chunks: ChunkRow[]): void {
   if (chunks.length === 0) {
     throw new Error('A completed case must contain at least one chunk.');
@@ -51,7 +68,8 @@ export async function buildManifest(
     duration_ms: caseRow.duration_ms,
     timeslice_ms: 5000,
     mime_type: caseRow.mime_type,
-    video_filename: `evidence_${caseRow.case_id}.${caseRow.mime_type.toLowerCase().includes('mp4') ? 'mp4' : 'webm'}`,
+    video_filename: `evidence_${caseRow.case_id}.${extensionForMimeType(caseRow.mime_type)}`,
+    capture_source: caseRow.capture_source ?? 'LIVE',
     video_size_bytes: video.size,
     final_file_hash: finalFileHash,
     chain_head: chunks[chunks.length - 1].chained_hash,

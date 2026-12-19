@@ -34,6 +34,7 @@ export interface CaseManifest {
   timeslice_ms: 5000;
   mime_type: string;             // exact string used by MediaRecorder
   video_filename: string;        // evidence_<case_id>.<webm|mp4>
+  capture_source?: 'LIVE' | 'IMPORTED';
   video_size_bytes: number;      // must equal Σ chunks[i].size_bytes
   final_file_hash: Hex64;        // §3.3
   chain_head: Hex64;             // == chunks[N-1].chained_hash
@@ -141,6 +142,7 @@ export interface CaseRow {
   final_file_hash: Hex64 | null;
   video_size_bytes: number | null;
   gps_start: GpsFix | null;
+  capture_source?: 'LIVE' | 'IMPORTED';
   device: CaseManifest['device'];
   created_at: number;                    // epoch ms, for "newest first"
 }

@@ -371,7 +371,8 @@ export interface CaseManifest {
   duration_ms: number;
   timeslice_ms: 5000;
   mime_type: string;             // exact string used by MediaRecorder
-  video_filename: string;        // evidence_<case_id>.<webm|mp4>
+  video_filename: string;        // evidence_<case_id>.<webm|mp4|mov|jpg|jpeg|png|webp>
+  capture_source?: 'LIVE' | 'IMPORTED'; // omitted legacy value means LIVE
   video_size_bytes: number;      // must equal Σ chunks[i].size_bytes
   final_file_hash: Hex64;        // §3.3
   chain_head: Hex64;             // == chunks[N-1].chained_hash
@@ -386,7 +387,7 @@ export interface CaseManifest {
 }
 ```
 
-**Manifest validation (Verifier, before any hashing):** `manifest_version === 1`; `hash_spec_id === 'TEW-HASH-v1'`; all hashes match lowercase `HEX64`; `chunks.length === chunk_count > 0`; `index` values are `0..N-1`; `size_bytes` is a positive safe integer; `offset_bytes` is a non-negative safe integer (0 is required for chunk 0 because it is the start offset), and all computed end offsets remain safe integers; offsets are contiguous (`offset_{i+1} = offset_i + size_i`); `Σ size_bytes === video_size_bytes`; `chain_head` equals last chained hash; `case_id` matches lowercase UUID regex `^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`; timestamp fields match their declared ISO-8601 format and represent valid calendar dates/times (`Date.parse` is finite and round-trip validation rejects normalized impossible dates). `video_filename` matches `^evidence_<escaped-case_id>\\.(webm|mp4)$`. Any failure → input error.
+**Manifest validation (Verifier, before any hashing):** `manifest_version === 1`; `hash_spec_id === 'TEW-HASH-v1'`; all hashes match lowercase `HEX64`; optional `capture_source` is `LIVE` or `IMPORTED` (omitted means `LIVE`); `chunks.length === chunk_count > 0`; `index` values are `0..N-1`; `size_bytes` is a positive safe integer; `offset_bytes` is a non-negative safe integer (0 is required for chunk 0 because it is the start offset), and all computed end offsets remain safe integers; offsets are contiguous (`offset_{i+1} = offset_i + size_i`); `Σ size_bytes === video_size_bytes`; `chain_head` equals last chained hash; `case_id` matches lowercase UUID regex `^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`; timestamp fields match their declared ISO-8601 format and represent valid calendar dates/times (`Date.parse` is finite and round-trip validation rejects normalized impossible dates). `video_filename` matches `^evidence_<escaped-case_id>\\.(webm|mp4|mov|jpg|jpeg|png|webp)$`. Any failure → input error.
 
 ### 5.2 Anchor payloads
 
@@ -536,6 +537,7 @@ export interface CaseRow {
   final_file_hash: Hex64 | null;
   video_size_bytes: number | null;
   gps_start: GpsFix | null;
+  capture_source?: 'LIVE' | 'IMPORTED'; // omitted legacy value means LIVE
   device: CaseManifest['device'];
   created_at: number;                    // epoch ms, for "newest first"
 }
@@ -576,7 +578,7 @@ Generated client-side with **JSZip**, **STORE** (no compression) so video bytes 
 
 ```
 EvidencePack_<case_id>.zip
-├── evidence_<case_id>.webm              # exact bytes of new Blob(chunks in index order); .mp4 if mime is mp4
+├── evidence_<case_id>.<media extension> # exact bytes of new Blob(chunks in index order)
 ├── manifest.json                        # CaseManifest (JSON.stringify(m, null, 2))
 └── BSA_Section63_Evidence_Pack.pdf      # 3 pages for typical demo recordings (<=10 chunks); spills cleanly beyond that
 ```
@@ -660,6 +662,7 @@ tamper-evident-witness/
 ├── lib/
 │   ├── crypto.ts                   # sha256Hex, concatBytes, chainHash (ONLY hashing code)
 │   ├── recorder.ts                 # MIME fallback, MediaRecorder, serial sealing queue
+│   ├── importer.ts                 # local-only existing media sealing in 8 MiB chunks
 │   ├── storage.ts                  # Dexie schema, CaseRow/ChunkRow helpers
 │   ├── anchor-client.ts            # POST/GET /api/anchor, retry + backoff
 │   ├── anchor-store.ts             # Supabase in production; Map-only local dev
@@ -673,6 +676,7 @@ tamper-evident-witness/
 │   └── __tests__/
 │       ├── crypto.test.ts          # golden vectors (§3.5)
 │       ├── verify.test.ts          # tamper matrix (§11)
+│       ├── import.test.ts          # imported media sealing and verification
 │       └── pdf.test.ts             # page count, footer, prohibited phrases
 ├── supabase/
 │   └── schema.sql                  # anchors table

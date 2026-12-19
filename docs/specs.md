@@ -42,6 +42,7 @@
 | Element | Requirement |
 | --- | --- |
 | One-tap start | Single large button. Requests camera + mic (+ GPS) permission on first tap. Microphone denial shows an inline permission message. |
+| Seal existing file | Secondary button opens a local file picker for existing videos or photos. Seal in 8 MiB chunks without uploading media; reject empty, unsupported, or over-60-MB files inline. |
 | Live preview | Rear camera by default. |
 | Chunk sealing counter | Text: `Pieces sealed: N ✔`. At stop time `t` seconds, the sealed chunk count is `⌈t/5⌉`; a non-empty final partial chunk is sealed. |
 | Silent GPS + IST stamp | GPS is captured once at start (`gps_start`); per-chunk `gps` is reserved and null. Display the IST stamp as small, non-intrusive text (`IST 16:32:08`). No pop-ups after permission is granted. |
@@ -55,6 +56,7 @@
 | Element | Requirement |
 | --- | --- |
 | Case list | Cases from IndexedDB, newest first. Each shows date, IST time, duration, chunk count. |
+| Imported case note | Imported files show: `Imported from existing storage — integrity is proven since sealing, not original capture.` |
 | Hash-chain visual | One 🔒 block per chunk linked by arrows (`🔒 → 🔒 → 🔒`). Tap a block to see its chunk index and truncated hash. |
 | Anchor proof | Plain-language line: `Anchored at 4:32 PM IST`. Shows `Not yet anchored` if the queue is pending. |
 | Storage note | Show: `Export soon; browser storage can be cleared.` |
@@ -73,7 +75,7 @@ Playback note: play the exported video in Chrome or VLC.
 
 **Evidence Pack contents (ZIP):**
 
-- `evidence_<case_id>.webm` (original video, unmodified)
+- `evidence_<case_id>.<webm|mp4|mov|jpg|jpeg|png|webp>` (original media, unmodified)
 - `manifest.json` (schema per `docs/ARCHITECTURE.md`)
 - `BSA_Section63_Evidence_Pack.pdf` (3 pages, see §4)
 
@@ -85,6 +87,7 @@ Playback note: play the exported video in Chrome or VLC.
   - (b) raw video + `manifest.json` (two files).
 - Verification runs entirely in the browser. The video is never uploaded.
 - Verifier re-hashes each chunk and recomputes the chain using the `docs/ARCHITECTURE.md` formula, then compares with the manifest. It may also query the anchor endpoint to confirm the anchored hashes match.
+- Imported manifests show: `Imported from existing storage — integrity is proven since sealing, not original capture.` Imported chunk mismatches use byte offsets rather than elapsed video times.
 
 **Outputs (exactly two):**
 

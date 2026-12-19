@@ -109,8 +109,20 @@ export async function listCases(): Promise<CaseRow[]> {
 }
 
 export async function getPendingChunks(): Promise<ChunkRow[]> {
-  return getDatabase().chunks
+  const db = getDatabase();
+  const pendingChunks = await db.chunks
     .where('anchor_status')
     .anyOf('PENDING', 'ANCHORING')
     .toArray();
+  const caseIds = [...new Set(pendingChunks.map(chunk => chunk.case_id))];
+  const cases = await db.cases.bulkGet(caseIds);
+  const casesById = new Map(cases
+    .filter((row): row is CaseRow => row !== undefined)
+    .map(row => [row.case_id, row]));
+
+  return pendingChunks.filter(chunk => {
+    const row = casesById.get(chunk.case_id);
+    return row !== undefined
+      && (row.capture_source !== 'IMPORTED' || row.status === 'COMPLETE');
+  });
 }

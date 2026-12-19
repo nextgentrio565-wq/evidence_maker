@@ -13,6 +13,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3
 const UTC_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const IST_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+05:30$/;
 const NO_ANCHOR_MESSAGE = 'No independent time record matched this pack.';
+const MEDIA_EXTENSIONS = ['webm', 'mp4', 'mov', 'jpg', 'jpeg', 'png', 'webp'] as const;
 
 type LookupDependency = (id: string, ms: number) => Promise<AnchorLookupResponse | null>;
 
@@ -148,9 +149,14 @@ export function validateManifest(value: unknown): string | null {
   if (!isValidGps(value.gps_start)) {
     return 'Manifest GPS details are invalid.';
   }
+  if (value.capture_source !== undefined
+    && value.capture_source !== 'LIVE'
+    && value.capture_source !== 'IMPORTED') {
+    return 'Manifest capture source is invalid.';
+  }
   if (typeof value.video_filename !== 'string'
-    || value.video_filename !== `evidence_${value.case_id}.webm`
-      && value.video_filename !== `evidence_${value.case_id}.mp4`) {
+    || !MEDIA_EXTENSIONS.some(extension =>
+      value.video_filename === `evidence_${value.case_id}.${extension}`)) {
     return 'Manifest video filename is invalid.';
   }
   if (!isPositiveSafeInteger(value.video_size_bytes)
@@ -543,7 +549,8 @@ export async function readEvidenceInput(files: readonly File[]): Promise<Evidenc
     if (!isRecord(parsedManifest) || typeof parsedManifest.video_filename !== 'string') {
       return { ok: false, input_error: 'The manifest does not name a video file.' };
     }
-    const videos = entries.filter(entry => /\.(webm|mp4)$/i.test(entry.name.split('/').at(-1) ?? ''));
+    const videos = entries.filter(entry =>
+      /\.(webm|mp4|mov|jpe?g|png|webp)$/i.test(entry.name.split('/').at(-1) ?? ''));
     if (videos.length !== 1) {
       return { ok: false, input_error: 'The ZIP must contain exactly one video file.' };
     }

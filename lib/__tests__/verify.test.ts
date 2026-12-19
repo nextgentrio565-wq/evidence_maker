@@ -7,6 +7,7 @@ import {
   authenticResultTitle,
   noIndependentAnchorMessage,
   readEvidenceInput,
+  validateManifest,
   verifyEvidence,
 } from '../verify';
 import type {
@@ -408,6 +409,24 @@ describe('verifyEvidence tamper matrix', () => {
       expect(input.input_error).toBe('The ZIP must contain exactly one video file.');
     }
   });
+
+  it.each(['webm', 'mp4', 'mov', 'jpg', 'jpeg', 'png', 'webp'])(
+    'accepts %s media filenames in manifests and Evidence Pack ZIPs',
+    async extension => {
+      const fixture = await createFixture();
+      fixture.manifest.video_filename = `evidence_${CASE_ID}.${extension}`;
+      expect(validateManifest(fixture.manifest)).toBeNull();
+
+      const zip = new JSZip();
+      zip.file('manifest.json', JSON.stringify(fixture.manifest));
+      zip.file(fixture.manifest.video_filename, asBuffer(fixture.video));
+      const bytes = await zip.generateAsync({ type: 'uint8array' });
+      const input = await readEvidenceInput([
+        new File([asBuffer(bytes)], 'pack.zip', { type: 'application/zip' }),
+      ]);
+      expect(input.ok).toBe(true);
+    },
+  );
 
   it.each([
     ['zero chunk size', (manifest: CaseManifest) => { manifest.chunks[0].size_bytes = 0; }],

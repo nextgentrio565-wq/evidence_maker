@@ -9,12 +9,16 @@ interface VerdictCardProps {
   result: VerificationResult;
   authenticTitle: string;
   alteredTitle: string;
+  imported?: boolean;
+  mismatchByteRange?: { start: number; end: number } | null;
 }
 
 export default function VerdictCard({
   result,
   authenticTitle,
   alteredTitle,
+  imported = false,
+  mismatchByteRange = null,
 }: VerdictCardProps) {
   const authentic = result.verdict === 'AUTHENTIC';
 
@@ -37,7 +41,9 @@ export default function VerdictCard({
           </details>
         </div>
       )}
-      {!authentic && <MismatchDetail result={result} />}
+      {!authentic && (
+        <MismatchDetail result={result} imported={imported} byteRange={mismatchByteRange} />
+      )}
       {result.anchor.status !== 'MATCH' && (
         <p>No independent time record matched this pack.</p>
       )}
@@ -45,6 +51,9 @@ export default function VerdictCard({
         <p>{result.anchor.records_checked} of {result.checks.chunk_count_expected} chunks anchored</p>
       )}
       <p className="verdict-note">{RESULT_NOTE}</p>
+      {imported && (
+        <p>Imported from existing storage — integrity is proven since sealing, not original capture.</p>
+      )}
     </section>
   );
 }

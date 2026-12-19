@@ -121,6 +121,16 @@ describe('buildEvidencePdf', () => {
     }
   });
 
+  it('identifies imported media on Page 2', async () => {
+    const manifest = manifestFor(1);
+    manifest.capture_source = 'IMPORTED';
+    const pages = pageStreams(await buildEvidencePdf(manifest, 'DL', ''));
+
+    expect(pages[1]).toContain(
+      'Imported from existing storage — integrity is proven since sealing, not original capture.',
+    );
+  });
+
   it('changes only the cover page when the state changes', async () => {
     const manifest = manifestFor(2);
     const delhi = await buildEvidencePdf(manifest, 'DL', 'Nokia XR21');

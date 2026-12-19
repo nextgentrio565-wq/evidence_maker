@@ -213,6 +213,13 @@ export async function buildEvidencePdf(
   doc.setFontSize(7);
   const notice = 'Date, time, GPS and device are reported by the recording device and are not independently verified.';
   doc.text(doc.splitTextToSize(notice, pageWidth - 20), 10, 57);
+  if (manifest.capture_source === 'IMPORTED') {
+    doc.text(
+      'Imported from existing storage — integrity is proven since sealing, not original capture.',
+      10,
+      66,
+    );
+  }
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.7);
@@ -229,7 +236,9 @@ export async function buildEvidencePdf(
       `Time (IST): ${formatIst(manifest.start_timestamp)} hours`,
     );
   const statutoryLines = doc.splitTextToSize(completedPartA, pageWidth - 20);
-  doc.text(statutoryLines, 10, 70, { lineHeightFactor: 1.1 });
+  doc.text(statutoryLines, 10, manifest.capture_source === 'IMPORTED' ? 77 : 70, {
+    lineHeightFactor: 1.1,
+  });
 
   const reportPageCount = Math.max(1, Math.ceil(manifest.chunks.length / REPORT_CHUNK_LIMIT));
   for (let reportPage = 0; reportPage < reportPageCount; reportPage += 1) {

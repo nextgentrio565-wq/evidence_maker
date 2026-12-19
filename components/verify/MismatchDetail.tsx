@@ -19,13 +19,15 @@ function HashValue({ label, value }: HashValueProps) {
 function ChunkMismatchDetail({
   mismatch,
   anchorMismatch,
+  showElapsed,
 }: {
   mismatch: ChunkMismatch;
   anchorMismatch: boolean;
+  showElapsed: boolean;
 }) {
   return (
     <div className="mismatch-detail">
-      <p>{mismatch.wall_clock_ist_range}</p>
+      {showElapsed && <p>{mismatch.wall_clock_ist_range}</p>}
       <HashValue label={anchorMismatch ? 'Pack chunk hash' : 'Expected chunk hash'} value={mismatch.expected_chunk_hash} />
       <HashValue label={anchorMismatch ? 'Anchor chunk hash' : 'Found chunk hash'} value={mismatch.found_chunk_hash} />
       <HashValue label="Expected chained hash" value={mismatch.expected_chained_hash} />
@@ -34,7 +36,15 @@ function ChunkMismatchDetail({
   );
 }
 
-export default function MismatchDetail({ result }: { result: VerificationResult }) {
+export default function MismatchDetail({
+  result,
+  imported = false,
+  byteRange = null,
+}: {
+  result: VerificationResult;
+  imported?: boolean;
+  byteRange?: { start: number; end: number } | null;
+}) {
   const mismatch = result.failure?.first_mismatch ?? null;
   const anchorMismatch = result.failure?.kind === 'ANCHOR_MISMATCH';
   const failureKind = result.failure?.kind;
@@ -42,13 +52,19 @@ export default function MismatchDetail({ result }: { result: VerificationResult 
   return (
     <div className="mismatch-detail">
       {failureKind === 'CHUNK_HASH_MISMATCH' && mismatch && (
-        <p>{`Chunk ${mismatch.index + 1} (${mismatch.elapsed_range_label.replace('-', '–')} elapsed) does not match`}</p>
+        <p>{imported && byteRange
+          ? `Chunk ${mismatch.index + 1} (bytes ${byteRange.start}–${byteRange.end}) does not match`
+          : `Chunk ${mismatch.index + 1} (${mismatch.elapsed_range_label.replace('-', '–')} elapsed) does not match`}</p>
       )}
       {failureKind !== 'CHUNK_HASH_MISMATCH' && result.failure && (
         <p>{result.failure.message}</p>
       )}
       {mismatch && (
-        <ChunkMismatchDetail mismatch={mismatch} anchorMismatch={anchorMismatch} />
+        <ChunkMismatchDetail
+          mismatch={mismatch}
+          anchorMismatch={anchorMismatch}
+          showElapsed={!imported}
+        />
       )}
       {result.failure?.whole_file && (
         <>
