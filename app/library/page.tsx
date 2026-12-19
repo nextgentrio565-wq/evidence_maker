@@ -6,7 +6,7 @@ import ExportChecklist from '../../components/library/ExportChecklist';
 import StateSelect from '../../components/library/StateSelect';
 import { startRetryLoop, retryPending } from '../../lib/anchor-client';
 import { exportEvidencePack } from '../../lib/export';
-import { getChunksOrdered, listCases } from '../../lib/storage';
+import { getChunksOrdered, listCases, recoverInterruptedRecordings } from '../../lib/storage';
 import { DEFAULT_STATE, type StateCode } from '../../lib/state-config';
 import type { CaseRow, ChunkRow } from '../../lib/types';
 
@@ -92,6 +92,7 @@ export default function LibraryPage() {
 
     void (async () => {
       try {
+        await recoverInterruptedRecordings();
         const rows = await listCases();
         const libraryCases = await Promise.all(rows.map(async row => ({
           row,
