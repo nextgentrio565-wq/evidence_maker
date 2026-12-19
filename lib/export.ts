@@ -1,0 +1,100 @@
+import packageJson from '../package.json';
+import { getChunksOrdered, listCases } from './storage';
+import { validateManifest } from './verify';
+import { sha256Hex } from './crypto';
+import type { CaseManifest, CaseRow, ChunkRow } from './types';
+
+function assertContiguousChunks(caseRow: CaseRow, chunks: ChunkRow[]): void {
+  if (chunks.length === 0) {
+    throw new Error('A completed case must contain at least one chunk.');
+  }
+  chunks.forEach((chunk, index) => {
+    if (chunk.case_id !== caseRow.case_id || chunk.chunk_index !== index) {
+      throw new Error('Chunk indexes are not contiguous or do not belong to this case.');
+    }
+  });
+}
+
+export async function buildManifest(
+  caseRow: CaseRow,
+  chunks: ChunkRow[],
+  makeModel: string,
+): Promise<CaseManifest> {
+  if (caseRow.status !== 'COMPLETE'
+    || caseRow.end_timestamp === null
+    || caseRow.final_file_hash === null
+    || caseRow.video_size_bytes === null) {
+    throw new Error('Only completed cases can be exported.');
+  }
+  assertContiguousChunks(caseRow, chunks);
+
+  const video = new Blob(chunks.map(chunk => chunk.blob), { type: caseRow.mime_type });
+  const finalFileHash = await sha256Hex(await video.arrayBuffer());
+  if (finalFileHash !== caseRow.final_file_hash
+    || video.size !== caseRow.video_size_bytes
+    || chunks.length !== caseRow.chunk_count
+    || chunks.some(chunk => chunk.size_bytes !== chunk.blob.size)) {
+    throw new Error('STORAGE_CORRUPTION: assembled video does not match the stored file hash.');
+  }
+
+  let offset = 0;
+  const manifest: CaseManifest = {
+    manifest_version: 1,
+    hash_spec_id: 'TEW-HASH-v1',
+    app_version: packageJson.version,
+    case_id: caseRow.case_id,
+    start_timestamp: caseRow.start_timestamp,
+    end_timestamp: caseRow.end_timestamp,
+    duration_ms: caseRow.duration_ms,
+    timeslice_ms: 5000,
+    mime_type: caseRow.mime_type,
+    video_filename: `evidence_${caseRow.case_id}.${caseRow.mime_type.toLowerCase().includes('mp4') ? 'mp4' : 'webm'}`,
+    video_size_bytes: video.size,
+    final_file_hash: finalFileHash,
+    chain_head: chunks[chunks.length - 1].chained_hash,
+    chunk_count: chunks.length,
+    chunks: chunks.map(chunk => {
+      const manifestChunk = {
+        index: chunk.chunk_index,
+        offset_bytes: offset,
+        size_bytes: chunk.size_bytes,
+        elapsed_ms_start: chunk.elapsed_ms_start,
+        elapsed_ms_end: chunk.elapsed_ms_end,
+        sealed_at: chunk.sealed_at,
+        chunk_hash: chunk.chunk_hash,
+        chained_hash: chunk.chained_hash,
+        gps: chunk.gps,
+        anchor: {
+          status: chunk.anchor_status === 'ANCHORED' ? 'ANCHORED' as const : 'PENDING' as const,
+          server_timestamp_ist: chunk.anchor_status === 'ANCHORED'
+            ? chunk.server_timestamp_ist
+            : null,
+        },
+      };
+      offset += chunk.size_bytes;
+      return manifestChunk;
+    }),
+    device: {
+      ...caseRow.device,
+      make_model: makeModel || caseRow.device.make_model,
+    },
+    gps_start: caseRow.gps_start,
+  };
+  const validationError = validateManifest(manifest);
+  if (validationError) {
+    throw new Error(`INVALID_MANIFEST: ${validationError}`);
+  }
+  return manifest;
+}
+
+export async function assembleVideo(caseId: string): Promise<Blob> {
+  const [caseRow, chunks] = await Promise.all([
+    listCases().then(cases => cases.find(row => row.case_id === caseId)),
+    getChunksOrdered(caseId),
+  ]);
+  if (!caseRow || caseRow.status !== 'COMPLETE') {
+    throw new Error('Completed case was not found.');
+  }
+  assertContiguousChunks(caseRow, chunks);
+  return new Blob(chunks.map(chunk => chunk.blob), { type: caseRow.mime_type });
+}
